@@ -69,6 +69,7 @@ from sglang.srt.layers.quantization.fp8_utils import (
 from sglang.srt.layers.quantization.kv_cache import BaseKVCacheMethod
 from sglang.srt.layers.quantization.marlin_utils_fp8 import prepare_fp8_layer_for_marlin
 from sglang.srt.layers.quantization.unquant import (
+    UnquantizedEmbeddingMethod,
     UnquantizedFusedMoEMethod,
     UnquantizedLinearMethod,
 )
@@ -235,6 +236,7 @@ class Fp8Config(QuantizationConfig):
         use_mxfp8: bool = False,
         is_fp4_experts: bool = False,
         kv_cache_quant_algo: Optional[str] = None,
+        lm_head_quantized: bool = False,
     ) -> None:
         super().__init__()
         # DSV4 mxfp4-packed (True) vs converted FP8 (False); injected by
@@ -242,6 +244,7 @@ class Fp8Config(QuantizationConfig):
         self.is_fp4_experts = is_fp4_experts
         self.dequant_fp4_to_fp8 = False
         self.is_checkpoint_fp8_serialized = is_checkpoint_fp8_serialized
+        self.lm_head_quantized = lm_head_quantized
         if is_checkpoint_fp8_serialized:
             log_info_on_rank0(logger, "Detected fp8 checkpoint.")
         if activation_scheme not in ACTIVATION_SCHEMES:
@@ -350,11 +353,17 @@ class Fp8Config(QuantizationConfig):
         from sglang.srt.layers.linear import LinearBase
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
         from sglang.srt.layers.radix_attention import RadixAttention
+        from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
 
-        if isinstance(layer, LinearBase):
+        parallel_lm_head_quantized = (
+            isinstance(layer, ParallelLMHead) and self.lm_head_quantized
+        )
+        if isinstance(layer, LinearBase) or parallel_lm_head_quantized:
             if is_layer_skipped(
                 prefix, self.ignored_layers, fused_mapping=self.packed_modules_mapping
             ):
+                if parallel_lm_head_quantized:
+                    return UnquantizedEmbeddingMethod()
                 return UnquantizedLinearMethod()
             if is_npu() and self.use_mxfp8:
                 from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (

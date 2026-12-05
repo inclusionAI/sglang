@@ -64,7 +64,7 @@ from sglang.srt.utils import (
     log_info_on_rank0,
     print_warning_once,
 )
-from sglang.srt.utils.common import is_cuda_alike
+from sglang.srt.utils.common import is_cuda_alike, is_sm121
 from sglang.utils import is_in_ci
 
 try:
@@ -1080,6 +1080,16 @@ def _drop_file_cache_after_load(path: str) -> None:
             os.close(fd)
 
 
+def _detach_mmap_tensor(tensor: torch.Tensor) -> torch.Tensor:
+    # On GB10 unified memory (sm_121, CUDA 13.5 / driver 620.70), H2D copy_
+    # from file-backed safetensors mmap hits a ~230 ms/tensor slow path when
+    # PTEs are cold or reclaimed. Cloning into anonymous CPU RAM at yield time
+    # avoids the stall with only single-tensor peak overhead.
+    if tensor.device.type == "cpu":
+        return tensor.clone()
+    return tensor
+
+
 def safetensors_weights_iterator(
     hf_weights_files: List[str],
     disable_mmap: bool = False,
@@ -1110,9 +1120,11 @@ def safetensors_weights_iterator(
                 for name in sorted(result.keys()):
                     yield name, result[name]
         else:
+            detach_mmap = is_sm121()
             with safetensors.safe_open(st_file, framework="pt", device="cpu") as f:
                 for name in f.keys():
-                    yield name, f.get_tensor(name)
+                    tensor = f.get_tensor(name)
+                    yield name, _detach_mmap_tensor(tensor) if detach_mmap else tensor
         if drop_cache_after_load:
             _drop_file_cache_after_load(st_file)
 
@@ -1212,10 +1224,11 @@ def multi_thread_safetensors_weights_iterator(
         else:
             futures_iter = concurrent.futures.as_completed(futures)
 
+        detach_mmap = not disable_mmap and is_sm121()
         for future in futures_iter:
             st_file, state_dict = future.result()
             for name, param in state_dict.items():
-                yield name, param
+                yield name, _detach_mmap_tensor(param) if detach_mmap else param
             del state_dict
             if drop_cache_after_load:
                 _drop_file_cache_after_load(st_file)
@@ -1270,6 +1283,7 @@ def buffered_multi_thread_safetensors_weights_iterator(
             bar_format=BAR_FORMAT,
             position=tqdm._get_free_pos(),
         ) as pbar:
+            detach_mmap = not disable_mmap and is_sm121()
             while pending:
                 st_file, future = pending.popleft()
                 state_dict = future.result()
@@ -1281,7 +1295,8 @@ def buffered_multi_thread_safetensors_weights_iterator(
                     pending.append((next_file, executor.submit(_load_file, next_file)))
 
                 for name in sorted(state_dict.keys()):
-                    yield name, state_dict[name]
+                    param = state_dict[name]
+                    yield name, _detach_mmap_tensor(param) if detach_mmap else param
                 del state_dict
                 if drop_cache_after_load:
                     # DONTNEED reduces page-cache pressure after copying weights,

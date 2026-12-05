@@ -1332,6 +1332,7 @@ class BailingMoeV3ForCausalLM(nn.Module):
                 lm_head_quant_config = Fp8Config(
                     is_checkpoint_fp8_serialized=False,
                     activation_scheme="dynamic",
+                    lm_head_quantized=True,
                 )
                 log_info_on_rank0(
                     logger,
